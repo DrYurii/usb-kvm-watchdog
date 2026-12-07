@@ -1,0 +1,503 @@
+#!/bin/bash
+# usb-kvm-watchdog: reset the USB host controller when enumeration behind a hub stalls.
+#
+# Re-attaching the KVM hub sometimes leaves the devices behind it dead, in one of two ways. In a stall every
+# transfer through the hub times out and the kernel's hub worker sits in 5 s timeouts for minutes. In a
+# failed enumeration the transfers fail outright and the kernel gives up on a port. Either way the keyboard
+# and mouse stay dead until the controller is reset. This does that reset automatically and saves the
+# controller state first.
+#
+# A stall is detected through the hub's device lock: the kernel holds it while it enumerates behind the hub,
+# and reading the sysfs attribute bNumInterfaces also needs it. Healthy enumeration holds it for a second or
+# three (each attach logs the measured time); a stall holds it for minutes.
+# A failed enumeration is detected from the kernel's own verdict, "unable to enumerate USB device" for a
+# port behind the hub, logged after the hub's latest attach.
+# A dead controller takes every device on it, the laptop's own keyboard included: the kernel logs "HC died"
+# and disconnects them all, and only a new bind brings it back (2026-12-07, seven seconds after an attach).
+# It is detected from that line (ctrl_dead), when the hub goes during a watch and whenever any device on a
+# controller is removed, and reset like a stall, under the same budget and storage guard.
+#
+#   usb-kvm-watchdog --daemon          wait for the hub to be attached, then watch it (run by systemd)
+#   usb-kvm-watchdog 3-3               watch one hub once
+#   usb-kvm-watchdog --reset-now 3-3   save diagnostics and reset its controller immediately
+#   usb-kvm-watchdog --controller-check 0000:00:14.0
+#                                      reset that controller if it is dead (run by the daemon on removals)
+#   --check in front of any of these   report only, never reset (needs no root)
+
+set -u
+
+SYS=${USBWD_SYSFS:-/sys}
+MATCH=${USBWD_MATCH:-5e3/610/}            # uevent PRODUCT prefix of the hub to watch (vendor/product in hex)
+STALL_SECS=${USBWD_STALL_SECS:-8}         # lock held this long = stalled
+WATCH_SECS=${USBWD_WATCH_SECS:-15}        # how long after attach a stall may still begin
+MAX_RESETS=${USBWD_MAX_RESETS:-2}         # automatic resets allowed per RESET_WINDOW
+RESET_WINDOW=${USBWD_RESET_WINDOW:-600}
+SETTLE_SECS=${USBWD_SETTLE_SECS:-10}      # after a dead controller's reset, look at it again this much later
+if [ "$(id -u)" = 0 ]; then
+  STATE=${USBWD_STATE:-/run/usb-kvm-watchdog}
+  LOGDIR=${USBWD_LOG:-/var/log/usb-kvm-watchdog}
+else
+  STATE=${USBWD_STATE:-${XDG_RUNTIME_DIR:-/tmp}/usb-kvm-watchdog}
+  LOGDIR=${USBWD_LOG:-$STATE/log}
+fi
+
+check=""
+cmd=watch
+while [ $# -gt 0 ]; do
+  case $1 in
+    --check) check=--check ;;
+    --daemon) cmd=daemon ;;
+    --dispatch) cmd=dispatch ;;
+    --reset-now) cmd=reset ;;
+    --controller-check) cmd=ctrlcheck ;;
+    *) break ;;
+  esac
+  shift
+done
+dev=${1:-}
+devdir=$SYS/bus/usb/devices/$dev
+WORST=0
+KFAILED=0 # ports behind the hub the kernel gave up on since the hub's latest attach
+KERRS=0   # failed transfers it logged behind the hub in that time
+declare -A URB0=()
+CTRL="" # the hub's host controller, remembered because the hub itself may be gone after a reset
+
+say() { echo "${dev:-watchdog}: $*"; }
+ms() {
+  local t=${EPOCHREALTIME:-}
+  if [ -n "$t" ]; then
+    t=${t/[.,]/}
+    echo $((t / 1000))
+  else
+    date +%s%3N # bash older than 5.0
+  fi
+}
+
+# 0: device lock obtained   1: still blocked after $1 seconds   2: the hub is gone
+probe() {
+  local attr=$devdir/bNumInterfaces fd pid v rc
+  [ -e "$attr" ] || return 2
+  exec {fd}< <(exec cat "$attr" 2> /dev/null)
+  pid=$!
+  read -r -t "$1" -u "$fd" v
+  rc=$?
+  exec {fd}<&-
+  if [ "$rc" -gt 128 ]; then
+    kill "$pid" 2> /dev/null
+    return 1
+  fi
+  return 0
+}
+
+klog() {
+  if [ -n "${USBWD_KLOG:-}" ]; then cat "$USBWD_KLOG"; else dmesg; fi 2> /dev/null
+}
+
+# Sets KFAILED and KERRS from the kernel log. Only lines after the hub's latest attach line count, so an
+# earlier attach cannot leak in; both stay 0 if that line has left the log or the log cannot be read.
+kernel_verdict() {
+  local r
+  r=$(klog | awk -v d="$dev" '
+    index($0, "usb " d ": new ") && index($0, " USB device number ") { seen = 1; f = 0; e = 0; next }
+    !seen { next }
+    !(index($0, "usb " d "-port") || index($0, "usb " d ".") || index($0, "hub " d ":") || index($0, "hub " d ".")) { next }
+    index($0, ": unable to enumerate USB device") { f++; next }
+    /error -[0-9]+|err = -[0-9]+|not responding to setup address/ { e++ }
+    END { print f + 0, e + 0 }')
+  KFAILED=${r% *}
+  KERRS=${r#* }
+  [ "$KFAILED" -ge 0 ] 2> /dev/null || KFAILED=0
+  [ "$KERRS" -ge 0 ] 2> /dev/null || KERRS=0
+}
+
+# URB counters of the devices plugged straight into the same root hub, for instance a mouse jiggler. How far
+# they moved during an attach is logged with the verdict, to show what else the controller was doing.
+# Reading urbnum takes no device lock.
+urb_counts() {
+  local d n
+  for d in "$SYS/bus/usb/devices/${dev%%-*}"-*; do
+    case ${d##*/} in
+      *[.:]* | "$dev") continue ;;
+    esac
+    n=$(cat "$d/urbnum" 2> /dev/null) && echo "${d##*/} $n"
+  done
+}
+
+urb_start() {
+  local k v
+  URB0=()
+  while read -r k v; do URB0[$k]=$v; done < <(urb_counts)
+}
+
+urb_delta() {
+  local k v out=""
+  while read -r k v; do
+    [ -n "${URB0[$k]:-}" ] && [ "$v" -gt "${URB0[$k]}" ] && out+=" $k:$((v - URB0[$k]))"
+  done < <(urb_counts)
+  echo "${out:- none}"
+}
+
+# 0: healthy   1: stalled   2: the hub is gone.  WORST = longest time the lock was held, in ms.
+watch() {
+  local start before now rc held busy_since=0
+  start=$(ms)
+  WORST=0
+  urb_start
+  while :; do
+    before=$(ms)
+    probe 1
+    rc=$?
+    now=$(ms)
+    [ "$rc" = 2 ] && return 2
+    [ "$busy_since" -ne 0 ] || busy_since=$before
+    held=$((now - busy_since))
+    [ "$held" -gt "$WORST" ] && WORST=$held
+    if [ "$rc" = 0 ]; then
+      busy_since=0
+      [ $((now - start)) -ge $((WATCH_SECS * 1000)) ] && return 0
+      sleep 0.2
+    elif [ "$held" -ge $((STALL_SECS * 1000)) ]; then
+      return 1
+    fi
+  done
+}
+
+# Ports and interfaces under the hub. Uses only attributes that take no device lock, so it cannot hang.
+snapshot() {
+  local p d drv
+  for p in "$devdir":*/*-port* "$devdir".*:*/*-port*; do
+    [ -e "$p/state" ] && echo "port ${p##*/} state=$(cat "$p/state" 2> /dev/null)"
+  done
+  for d in "$devdir".*; do
+    [ -e "$d" ] || continue
+    case ${d##*/} in
+      *:*)
+        drv=$(readlink "$d/driver" 2> /dev/null)
+        echo "if ${d##*/} class=$(cat "$d/bInterfaceClass" 2> /dev/null) driver=${drv##*/}"
+        ;;
+      *) echo "dev ${d##*/} id=$(cat "$d/idVendor" 2> /dev/null):$(cat "$d/idProduct" 2> /dev/null)" ;;
+    esac
+  done
+}
+
+# sysfs directory of the PCI host controller the hub hangs off
+controller() {
+  local p
+  p=$(readlink -f "$devdir") || return 1
+  while [ -n "$p" ] && [ "$p" != / ]; do
+    case ${p##*/} in
+      usb[0-9]*)
+        echo "${p%/*}"
+        return 0
+        ;;
+    esac
+    p=${p%/*}
+  done
+  return 1
+}
+
+# name of a disk behind this controller that has a mounted filesystem, if any
+storage_in_use() {
+  local b
+  for b in "$SYS"/block/*; do
+    case $(readlink -f "$b") in
+      "$1"/*)
+        if lsblk -nro MOUNTPOINT "/dev/${b##*/}" 2> /dev/null | grep -q .; then
+          echo "${b##*/}"
+          return 0
+        fi
+        ;;
+    esac
+  done
+  return 1
+}
+
+# 0 when the controller ($1, its sysfs directory) is dead. The kernel's usb_hc_died() logs "HC died; cleaning
+# up" for the controller's PCI address, marks it dead and disconnects every device under its root hubs; nothing
+# revives it but a new bind. sysfs does not show it: the PCI device stays bound to xhci_hcd and its root hubs
+# stay registered with nothing under them (on 2026-12-07 usb3 and usb4 were disconnected only by the rebind by
+# hand six minutes later), which looks like an empty bus. So the signal is the kernel log: "HC died" for the
+# address after the latest "new USB bus registered" for it, which each bind logs. If that bind line has left
+# the log, a later "HC died" still counts, since the log drops its oldest lines first. An unbound controller
+# is in the middle of a rebind and is not dead.
+ctrl_dead() {
+  local pci=${1##*/} drv
+  drv=$(readlink -f "$1/driver" 2> /dev/null)
+  [ "${drv##*/}" = xhci_hcd ] || return 1
+  klog | awk -v p=" $pci: " '
+    index($0, p "new USB bus registered") { dead = 0 }
+    index($0, p "HC died") { dead = 1 }
+    END { exit !dead }'
+}
+
+# 0: the controller in CTRL was dead and has been reset   1: it is alive (or unknown)   2: it is dead and was
+# not reset (check mode, the budget, the storage guard, a failed reset). The lock is held from the read of the
+# log to the end of the bind, whose lines make the death old for the next reader: one reset a death, however
+# many removals and watches see it.
+dead_recover() {
+  local lk pci=${CTRL##*/} rc
+  [ -n "$CTRL" ] || return 1
+  mkdir -p "$STATE" || return 2
+  exec {lk}> "$STATE/controller-$pci.lock"
+  if ! flock -w 120 "$lk"; then
+    say "controller $pci: its lock was busy for 120 s, not checked"
+    exec {lk}>&-
+    return 2
+  fi
+  if ! ctrl_dead "$CTRL"; then
+    exec {lk}>&-
+    return 1
+  fi
+  say "DEAD: the kernel logged 'HC died' for controller $pci after its latest bind; every device on it is gone"
+  if [ -n "$check" ]; then
+    say "check mode: not resetting"
+    exec {lk}>&-
+    return 2
+  fi
+  recover auto
+  rc=$?
+  exec {lk}>&-
+  [ "$rc" = 0 ] || return 2
+  return 0
+}
+
+reset_allowed() {
+  local t n=0 cutoff
+  cutoff=$(($(date +%s) - RESET_WINDOW))
+  if [ -f "$STATE/resets" ]; then
+    while read -r t; do
+      [ "$t" -ge "$cutoff" ] 2> /dev/null && n=$((n + 1))
+    done < "$STATE/resets"
+  fi
+  [ "$n" -lt "$MAX_RESETS" ]
+}
+
+# Save what is needed to tell why transfers stopped: the driver's view of every slot, endpoint and port,
+# the kernel log, and a short trace of the bus. Every step is time-limited.
+capture() {
+  local ctrl=$1 out bus=${dev%%-*}
+  out=$LOGDIR/$(date +%Y%m%d-%H%M%S)
+  mkdir -p "$out" || return 1
+  snapshot > "$out/snapshot.txt" 2>&1
+  dmesg 2> /dev/null | tail -n 400 > "$out/dmesg-tail.txt"
+  modprobe usbmon 2> /dev/null
+  timeout 1.5 cat "$SYS/kernel/debug/usb/usbmon/${bus}u" > "$out/usbmon-bus$bus.txt" 2> /dev/null &
+  timeout 4 grep -rs . "$SYS/kernel/debug/usb/xhci/${ctrl##*/}" > "$out/xhci-debugfs.txt" 2> /dev/null
+  wait
+  find "$LOGDIR" -mindepth 1 -maxdepth 1 -type d | sort | head -n -10 | xargs -r rm -rf
+  echo "$out"
+}
+
+reset_controller() {
+  local ctrl=$1 pci=${1##*/} drv
+  drv=$(readlink -f "$ctrl/driver")
+  drv=${drv##*/}
+  if [ "$drv" != xhci_hcd ]; then
+    say "controller $pci is bound to '$drv', not xhci_hcd: leaving it alone"
+    return 1
+  fi
+  say "resetting controller $pci (xhci_hcd unbind, bind)"
+  echo "$pci" > "$ctrl/driver/unbind" || return 1
+  echo "$pci" > "$SYS/bus/pci/drivers/xhci_hcd/bind"
+}
+
+# $1 = auto: apply the rate limit
+recover() {
+  local ctrl disk out
+  if [ -z "$CTRL" ]; then
+    CTRL=$(controller) || {
+      say "cannot find the host controller"
+      return 1
+    }
+  fi
+  ctrl=$CTRL
+  if disk=$(storage_in_use "$ctrl") && [ -z "${USBWD_FORCE:-}" ]; then
+    say "a mounted filesystem is on $disk behind this controller: not resetting (USBWD_FORCE=1 overrides)"
+    return 1
+  fi
+  if [ "$1" = auto ]; then
+    if ! reset_allowed; then
+      say "already reset $MAX_RESETS times within ${RESET_WINDOW}s: giving up, use --reset-now by hand"
+      return 1
+    fi
+    date +%s >> "$STATE/resets"
+  fi
+  out=$(capture "$ctrl") && say "diagnostics saved in $out"
+  reset_controller "$ctrl"
+}
+
+wait_for_hub() { # $1 = how long to wait, in tenths of a second
+  local i
+  for ((i = 0; i < $1; i++)); do
+    [ -e "$devdir/bNumInterfaces" ] && return 0
+    sleep 0.1
+  done
+  return 1
+}
+
+report_healthy() {
+  local s
+  s=$(snapshot)
+  say "healthy: lock held at most $((WORST / 1000)).$((WORST % 1000 / 100)) s, $(grep -c '^dev ' <<< "$s") devices," \
+    "$(grep -c '^if .*driver=.' <<< "$s") interfaces bound, $KERRS failed transfers retried;" \
+    "URBs elsewhere on the bus:$(urb_delta)"
+}
+
+watch_hub() {
+  local lk rc
+  mkdir -p "$STATE" || exit 1
+  exec {lk}> "$STATE/$dev.lock"
+  if ! flock -n "$lk"; then # this hub is already being watched
+    [ "$cmd" = reset ] && say "the running service is watching the re-attach: see journalctl -t usb-kvm-watchdog"
+    exit 0
+  fi
+  # Remembered while the hub is here: a dead controller takes the hub with it.
+  [ -n "$CTRL" ] || CTRL=$(controller) || CTRL=""
+  while :; do
+    watch
+    rc=$?
+    if [ "$rc" = 2 ]; then
+      # Gone with a live controller: the switch went to another machine. Gone with a dead one: reset it.
+      dead_recover
+      rc=$?
+      if [ "$rc" = 1 ]; then
+        say "hub was removed${CTRL:+ (controller ${CTRL##*/} alive)}"
+        return 0
+      fi
+      [ "$rc" = 0 ] || return 1
+      # The hub is back in a second or two if the switch is still here. If it is not, the controller is
+      # looked at again before the switch is taken to be away.
+      until wait_for_hub 60; do
+        dead_recover
+        rc=$?
+        if [ "$rc" = 1 ]; then
+          say "controller ${CTRL##*/} is back after the reset, the hub is not: the switch is on another machine"
+          return 0
+        fi
+        [ "$rc" = 0 ] || return 1
+      done
+      continue
+    fi
+    kernel_verdict
+    if [ "$rc" = 0 ]; then
+      if [ "$KFAILED" = 0 ]; then
+        report_healthy
+        return 0
+      fi
+      say "FAILED: the kernel gave up on $KFAILED port(s) behind this hub (unable to enumerate USB device)"
+    else
+      say "STALL: device lock held for ${STALL_SECS}s, the kernel is stuck enumerating behind this hub"
+    fi
+    say "  $KERRS failed transfers logged; URBs elsewhere on the bus:$(urb_delta)"
+    snapshot | sed "s|^|$dev:   |"
+    if [ -n "$check" ]; then
+      say "check mode: not resetting"
+      return 1
+    fi
+    recover auto || return 1
+    # The hub is normally back within a second. On 2026-11-24 it stayed away after the first reset and
+    # returned after a second one, so do what worked then; the capture taken first shows the port state.
+    if ! wait_for_hub 60; then
+      say "hub is not back 6 s after the reset: saving the port state and resetting once more"
+      recover auto || return 1
+      wait_for_hub 300 || {
+        say "hub did not come back after a second reset: switch the KVM away and back"
+        return 1
+      }
+    fi
+  done
+}
+
+# Reads `udevadm monitor --kernel --property` and starts a watch for each matching hub that is attached.
+# Kernel uevents are used, not udev rules, because udev itself reads lock-taking attributes of the hub.
+dispatch() {
+  local line action="" devpath="" product="" p
+  while IFS= read -r line; do
+    case $line in
+      ACTION=*) action=${line#ACTION=} ;;
+      DEVPATH=*) devpath=${line#DEVPATH=} ;;
+      PRODUCT=*) product=${line#PRODUCT=} ;;
+      "")
+        if [ "$action" = add ] && [ -n "$devpath" ]; then
+          case $product in
+            "$MATCH"*) "$0" $check "${devpath##*/}" & ;;
+          esac
+        elif [ "$action" = remove ]; then
+          # A dying controller removes every device on it, so each removal has its controller checked,
+          # whether a hub watch runs or not. DEVPATH runs .../<PCI address>/usb<bus>/...
+          case $devpath in
+            */usb[0-9]*)
+              p=${devpath%%/usb[0-9]*}
+              "$0" $check --controller-check "${p##*/}" &
+              ;;
+          esac
+        fi
+        action="" devpath="" product=""
+        ;;
+    esac
+  done
+}
+
+if [ -z "$check" ] && [ "$SYS" = /sys ] && [ "$(id -u)" != 0 ] && [ "$cmd" != dispatch ]; then
+  echo "usb-kvm-watchdog: needs root to reset a controller; add --check to only report" >&2
+  exit 2
+fi
+
+case $cmd in
+  daemon)
+    say "waiting for hubs with PRODUCT=$MATCH*, and checking the controller of each removed device"
+    # A controller that died while no daemon listened sends no more removals: look at each one now.
+    for c in "$SYS"/bus/pci/drivers/xhci_hcd/????:??:??.?; do
+      [ -e "$c" ] && "$0" $check --controller-check "${c##*/}" &
+    done
+    udevadm monitor --kernel --property --subsystem-match=usb/usb_device | dispatch
+    ;;
+  ctrlcheck)
+    [ -n "$dev" ] && [ -e "$SYS/bus/pci/devices/$dev" ] || {
+      echo "usage: usb-kvm-watchdog [--check] --controller-check <PCI address, e.g. 0000:00:14.0>" >&2
+      exit 2
+    }
+    CTRL=$(readlink -f "$SYS/bus/pci/devices/$dev")
+    done_one=""
+    while :; do
+      dead_recover
+      rc=$?
+      case $rc in
+        0) done_one=1 ;;
+        1)
+          [ -n "$done_one" ] && say "controller is alive ${SETTLE_SECS}s after the reset"
+          exit 0
+          ;;
+        *) exit 1 ;;
+      esac
+      # One that dies again before any device is back on it sends no removal: look once more.
+      sleep "$SETTLE_SECS"
+    done
+    ;;
+  dispatch) dispatch ;;
+  reset)
+    [ -n "$dev" ] && [ -e "$devdir" ] || {
+      echo "usage: usb-kvm-watchdog --reset-now <usb device, e.g. 3-3>" >&2
+      exit 2
+    }
+    [ -n "$check" ] && {
+      say "check mode: would reset controller $(controller)"
+      exit 0
+    }
+    mkdir -p "$STATE"
+    recover manual || exit 1
+    wait_for_hub 150 || {
+      say "hub did not come back after the reset"
+      exit 1
+    }
+    watch_hub
+    ;;
+  watch)
+    [ -n "$dev" ] || {
+      echo "usage: usb-kvm-watchdog [--check] --daemon | [--check] <usb device> | --reset-now <usb device>" \
+        "| [--check] --controller-check <PCI address>" >&2
+      exit 2
+    }
+    watch_hub
+    ;;
+esac

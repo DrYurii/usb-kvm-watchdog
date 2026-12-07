@@ -1,0 +1,12 @@
+[Unit]
+Description=Reset the USB controller when hub 05e3:0610 stalls during enumeration
+
+[Service]
+Environment=USBWD_MATCH=5e3/610/
+ExecStart=/usr/local/sbin/usb-kvm-watchdog --daemon
+Restart=always
+RestartSec=2
+SyslogIdentifier=usb-kvm-watchdog
+
+[Install]
+WantedBy=multi-user.target
